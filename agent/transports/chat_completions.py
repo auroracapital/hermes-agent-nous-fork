@@ -453,6 +453,20 @@ def _mistral_tool_id(key: str) -> str:
     return "".join(chars)
 
 
+# Responses-backed routes (seen: a Meta backend behind an OpenAI-compatible proxy) reject a tool id over
+# 64 characters with HTTP 400, while other backends mint longer ones (66 and 107 chars measured). One
+# model group can serve both, so a long id minted in one turn is replayed to the strict backend next.
+_MAX_WIRE_TOOL_ID_LENGTH = 64
+
+
+def _capped_tool_id(key: str) -> str:
+    """``key`` when it fits the 64-char cap, else a stable ``call_`` digest of it (same surrogate as
+    ``codex_responses_adapter._clamp_responses_call_id``), so a call and its result still agree."""
+    if len(key) <= _MAX_WIRE_TOOL_ID_LENGTH:
+        return key
+    return f"call_{hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()[:32]}"
+
+
 def _sanitize_message(
     msg: Any, strip_extra_content: bool, strip_reasoning: frozenset = frozenset(),
     native_reasoning_details_type: str | None = None, *, mistral_tool_ids: bool = False,
@@ -471,6 +485,8 @@ def _sanitize_message(
     ``mistral_tool_ids`` maps the call ``id`` and the result ``tool_call_id`` through
     ``_mistral_tool_id`` from the pairing key the result writers use (``coalesce_tool_call_id``:
     ``call_id`` first, call half of a composite ``call|item`` id), so each pair stays matched.
+    On every other route an id over 64 characters is mapped through ``_capped_tool_id`` from that
+    same pairing key; ids within the cap are left byte-identical.
     """
     if not isinstance(msg, dict):
         return None
@@ -498,6 +514,11 @@ def _sanitize_message(
         if result_key and (mapped := _mistral_tool_id(result_key)) != msg["tool_call_id"]:
             out_msg["tool_call_id"] = mapped
             remapped = True
+    elif msg.get("role") == "tool":
+        result_id = msg.get("tool_call_id")
+        if isinstance(result_id, str) and len(result_id) > _MAX_WIRE_TOOL_ID_LENGTH:
+            out_msg["tool_call_id"] = _capped_tool_id(coalesce_tool_call_id({"id": result_id}) or result_id)
+            remapped = True
     if kept_details:
         out_msg["reasoning_details"] = kept_details
     tool_calls = msg.get("tool_calls")
@@ -516,6 +537,9 @@ def _sanitize_message(
                 keys.append("extra_content")
             key = coalesce_tool_call_id(tc) if mistral_tool_ids else ""
             mapped = _mistral_tool_id(key) if key else None
+            call_wire_id = tc.get("id")
+            if not mistral_tool_ids and isinstance(call_wire_id, str) and len(call_wire_id) > _MAX_WIRE_TOOL_ID_LENGTH:
+                mapped = _capped_tool_id(coalesce_tool_call_id(tc) or call_wire_id)
             if keys or (mapped is not None and mapped != tc.get("id")):
                 if copied_tool_calls is None:
                     copied_tool_calls = list(tool_calls)

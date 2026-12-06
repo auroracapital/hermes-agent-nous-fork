@@ -595,12 +595,11 @@ def uniquify_tool_call_ids(tool_calls: list, taken: Iterable[str] = ()) -> list:
             seen.add(cid)
             continue
         # range is bounded: at most len(seen) suffixes can already be taken.
-        # The Responses API rejects any call_id over 64 chars (Meta 400). A bare _d<n> suffix on an
-        # already-long id crosses that line; hash the suffix down so the wire id always fits.
-        room = 64 - len(cid) - 2
-        if room >= 2:
-            new_id = next(f"{cid}_d{n}" for n in range(2, len(seen) + 3) if f"{cid}_d{n}" not in seen)
-        else:
+        new_id = next(f"{cid}_d{n}" for n in range(2, len(seen) + 3) if f"{cid}_d{n}" not in seen)
+        # Responses-backed routes reject a call id over 64 chars (HTTP 400). When the suffix pushes an id
+        # that fitted over that cap, use a stable digest instead; an id already over it is left to the
+        # wire-side cap so stored history keeps one rule.
+        if len(cid) <= 64 < len(new_id):
             digest = hashlib.sha256(f"{cid}:{len(seen)}".encode("utf-8", "replace")).hexdigest()
             new_id = f"call_{digest[:32]}"
             while new_id in seen:

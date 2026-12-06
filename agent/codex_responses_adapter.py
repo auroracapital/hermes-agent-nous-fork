@@ -631,16 +631,9 @@ def _replay_tool_call_items(
             continue
         index = start_index + len(replayed)
         call_id = _resolve_call_id(tc.get("call_id"), tc.get("id"), fn_name, str(arguments), index, canonicalize_fc=True)
-        wire_call_id = wire_ids.for_call(call_id) if wire_ids else _clamp_responses_call_id(call_id)
-        # The Responses API caps every item id at 64 chars too, not only call_id (Meta 400 on input[].id).
-        # A provider-minted fc_ id can exceed that; fall back to the short derived id so the pair still replays.
-        raw_item_id = tc.get("response_item_id")
-        item_id = raw_item_id.strip() if isinstance(raw_item_id, str) else ""
-        if len(item_id) > _MAX_RESPONSES_ITEM_ID_LENGTH:
-            item_id = _derive_responses_function_call_id(wire_call_id, None)
         replayed.append(_ReplayItem.from_stored(tc, {
-            "type": "function_call", "id": item_id,
-            "call_id": wire_call_id,
+            "type": "function_call",
+            "call_id": wire_ids.for_call(call_id) if wire_ids else _clamp_responses_call_id(call_id),
             "name": coerce_tool_name(fn_name, fallback="fn"), "arguments": _coerce_arguments(arguments),
         }))
     return replayed
