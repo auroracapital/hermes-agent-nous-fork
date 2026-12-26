@@ -87,6 +87,14 @@ def _ok(args, cwd, env, **kw) -> str:
     return result.stdout
 
 
+def _worktree_env(wt: Path) -> dict:
+    """Only archive the requested checkout, even if Git discovers a parent repo."""
+    env = _env(wt)
+    if _ok(["rev-parse", "--is-inside-work-tree", "--show-prefix"], wt, env, timeout=5) != "true\n\n":
+        raise ArchiveError(f"not a Git worktree root: {wt}")
+    return env
+
+
 def _raw_attrs(args, cwd, env, empty_tree: str, **kw) -> str:
     """Run a content-converting command with attributes read from the empty tree (git >= 2.40);
     older git lacks ``--attr-source`` and falls back to the checkout's own attributes."""
@@ -222,7 +230,7 @@ def archive_preflight(wt_path, max_untracked_mb: float = 50) -> Optional[tuple[s
     from hermes_cli.worktree_retention import KEEP_UNARCHIVABLE, removal_blocker
     try:
         wt = Path(wt_path)
-        skipped = _split_oversized(wt, _untracked(wt, _env(wt)), max_untracked_mb)
+        skipped = _split_oversized(wt, _untracked(wt, _worktree_env(wt)), max_untracked_mb)
     except (ArchiveError, OSError, subprocess.SubprocessError) as exc:
         return KEEP_UNARCHIVABLE, str(exc)
     return removal_blocker(wt, skipped=skipped, gitlinks=True)
@@ -259,7 +267,7 @@ def snapshot_worktree(repo_root: str, wt_path, *, reason: str, max_untracked_mb:
     Never writes the tree's real index or working files (temporary ``GIT_INDEX_FILE`` only).
     """
     wt = Path(wt_path)
-    env = _env(wt)
+    env = _worktree_env(wt)
     # Shared refusal point (sweep, exit-time Archive, subagent finalization).
     unsafe = submodule_work(wt)
     if unsafe:

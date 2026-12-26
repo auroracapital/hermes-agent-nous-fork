@@ -83,6 +83,34 @@ def _set_worktrees_config(text):
     (home / "config.yaml").write_text(text, encoding="utf-8")
 
 
+def test_archive_rejects_directory_resolving_to_parent_checkout(repo):
+    from hermes_cli.worktree_archive import ArchiveError, archive_preflight, snapshot_worktree
+    from hermes_cli.worktree_retention import KEEP_UNARCHIVABLE
+
+    orphan = repo / ".worktrees" / "orphan"
+    orphan.mkdir()
+    (orphan / "notes.md").write_text("keep this directory", encoding="utf-8")
+    assert Path(_git(["rev-parse", "--show-toplevel"], orphan)) == repo
+
+    with pytest.raises(ArchiveError, match="not a Git worktree root"):
+        snapshot_worktree(str(repo), orphan, reason="test")
+
+    blocker = archive_preflight(orphan)
+    assert blocker is not None
+    assert blocker[0] == KEEP_UNARCHIVABLE
+    assert not _archives(repo)
+    assert (orphan / "notes.md").read_text(encoding="utf-8") == "keep this directory"
+
+
+@pytest.mark.platforms("posix")
+def test_archive_preflight_accepts_root_with_trailing_newline(repo):
+    from hermes_cli.worktree_archive import archive_preflight
+
+    renamed = repo.with_name("repo\n")
+    repo.rename(renamed)
+    assert archive_preflight(renamed) is None
+
+
 def test_removed_dirty_tree_restores_byte_for_byte_and_archiving_never_touches_the_tree(repo):
     """I1 + I4: HEAD, staged, unstaged (CRLF) and untracked bytes survive delete -> restore,
     even under eol rules from info/attributes and core.attributesFile (which ``--attr-source``
