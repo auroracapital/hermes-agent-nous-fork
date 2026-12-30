@@ -6,6 +6,7 @@ The real ``handle_ws`` dispatcher; only ``_dispatch_request`` is a gated async s
 """
 import asyncio
 import json
+import threading
 
 import pytest
 
@@ -170,3 +171,16 @@ async def test_a_slow_stored_read_never_holds_an_interrupt(rig, method):
         release.set()
     sock.inbound.put_nowait(None)
     await asyncio.wait_for(task, 30)
+
+
+@pytest.mark.asyncio
+async def test_backend_liveness_start_keeps_the_event_loop_running(rig, monkeypatch):
+    """The start reads config under a thread lock and writes a heartbeat row, so it must not hold the loop."""
+    sock, _gates, _log = rig
+    held, acquired = threading.Lock(), []
+    held.acquire()
+    monkeypatch.setattr(ws_mod, "_start_backend_liveness", lambda: acquired.append(held.acquire(timeout=5)))
+    asyncio.get_running_loop().call_later(0.2, held.release)  # can only fire while the loop is free
+    sock.inbound.put_nowait(None)
+    await asyncio.wait_for(ws_mod.handle_ws(sock), 30)
+    assert acquired == [True]
