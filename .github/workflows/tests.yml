@@ -44,7 +44,9 @@ jobs:
     # every slice agrees on the split without a planning job.
     name: Run tests (${{ matrix.slice }}/3)
     runs-on: ${{ github.repository == 'auroracapital/hermes-agent-nous-fork' && github.event_name == 'pull_request' && 'ubuntu-24.04' || 'blacksmith-32vcpu-ubuntu-2404' }}
-    timeout-minutes: 30
+    # Fork pull requests run on a 4-vCPU GitHub runner instead of the 32-vCPU runner, and a
+    # slice only reached about 40 percent within 30 minutes there.
+    timeout-minutes: ${{ github.repository == 'auroracapital/hermes-agent-nous-fork' && github.event_name == 'pull_request' && 120 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -116,7 +118,7 @@ jobs:
         env:
           HERMES_TEST_SLICE: ${{ matrix.slice }}/3
           HERMES_TEST_FORKSERVER: "1"
-          HERMES_TEST_WORKERS: 32
+          HERMES_TEST_WORKERS: ${{ github.repository == 'auroracapital/hermes-agent-nous-fork' && github.event_name == 'pull_request' && '4' || '32' }}
           HERMES_TEST_FILE_TIMEOUT: 600
           # Ensure tests don't accidentally call real APIs
           OPENROUTER_API_KEY: ""
