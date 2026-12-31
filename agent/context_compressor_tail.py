@@ -105,7 +105,7 @@ def reloaded_skill_to_keep(
         candidate = list(plan)
         candidate[i] = row
         price = compressor._tail_row_pricer(candidate)
-        cost = sum(price(j) for j in range(start, len(candidate)))
+        cost = sum(price(j) for j in range(tail_start, len(candidate)))
         return i if cost <= compressor.tail_token_budget else None
     return None
 

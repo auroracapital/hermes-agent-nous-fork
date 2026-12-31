@@ -173,6 +173,18 @@ class TestProtectedSkillPrune:
             else:
                 assert _skill_pruned_marker("guide") in rows[2]["content"]
 
+    def test_reload_budget_includes_a_handoff_inside_the_retained_tail(self):
+        c = _make_compressor(tail_mode="lean")
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        original = [{"role": "user", "content": "before"}, handoff] + _skill_view_pair("reload", "guide", 3072)
+        price = c._tail_row_pricer(original)
+        c.tail_token_budget = price(2) + price(3)  # Only the tool pair fits by itself.
+        plan = list(original)
+        plan[3] = {**original[3], "content": _summarize_tool_result(
+            "skill_view", '{"name":"guide"}', original[3]["content"])}
+        rows, _ = c._commit_window(original, plan, 1, 0, 1)
+        assert _skill_pruned_marker("guide") in rows[3]["content"]
+
     def test_lean_tail_keeps_only_the_latest_successful_reload(self):
         c = _make_compressor(tail_mode="lean")
         c.tail_token_budget = 10000
