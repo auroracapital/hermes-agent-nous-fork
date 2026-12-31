@@ -22,6 +22,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.context_compressor import (
     SKILL_PRUNED_MARKER_PREFIX,
     SUMMARY_PREFIX,
@@ -154,9 +156,10 @@ class TestProtectedSkillPrune:
         assert skill_row["content"].startswith("# fresh-skill instructions")
         assert SKILL_PRUNED_MARKER_PREFIX not in skill_row["content"]
 
-    def test_reloaded_skill_survives_the_next_compaction_only_when_it_fits(self):
+    @pytest.mark.parametrize("role", ["user", "assistant", "tool"])
+    def test_reloaded_skill_survives_the_next_compaction_only_when_it_fits(self, role):
         c = _make_compressor(tail_mode="lean")
-        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        handoff = {"role": role, "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
         original = [handoff] + _skill_view_pair("reload", "guide", size=3072)
         # Older than the six recent tool rounds. The call still belongs to the retained tail.
         for i in range(7):
@@ -168,7 +171,7 @@ class TestProtectedSkillPrune:
             plan[2] = {**original[2], "content": _summarize_tool_result(
                 "skill_view", '{"name":"guide"}', original[2]["content"])}
             rows, _ = c._commit_window(original, plan, 1, 0, 1)
-            if fits:
+            if fits and role != "tool":
                 assert rows[2]["content"] == original[2]["content"]
             else:
                 assert _skill_pruned_marker("guide") in rows[2]["content"]

@@ -80,8 +80,10 @@ def reloaded_skill_to_keep(
 
     if len(originals) != len(plan):
         return None
+    # Summary placement alternates between user and assistant. A tool result can quote either.
     handoff = next((i for i in reversed(range(len(originals)))
-                    if originals[i].get("role") == "user" and compressor._is_context_summary_message(originals[i])), None)
+                    if originals[i].get("role") in {"user", "assistant"}
+                    and compressor._is_context_summary_message(originals[i])), None)
     if handoff is None:
         return None
     marked = set(_extract_pruned_skill_names(_content_text_for_contains(originals[handoff].get("content"))))
