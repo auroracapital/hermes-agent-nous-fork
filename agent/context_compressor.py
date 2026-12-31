@@ -795,8 +795,11 @@ _SKILL_PRUNED_MARKER_RE = re.compile(
 )
 
 
-def _extract_pruned_skill_names(text: str) -> list[str]:
-    """Return skill names referenced by prune markers in *text*, in order."""
+def _extract_pruned_skill_names(text: str, *, role: str | None = None) -> list[str]:
+    """Collect markers in order. Tool logs may quote markers without actually pruning a skill."""
+    if role == "tool" and not (text or "").startswith((SKILL_PRUNED_MARKER_PREFIX, "[skill_view] name=")):
+        if not text or not text.startswith("[") or not is_demoted_stub(text):
+            return []
     return list(dict.fromkeys(m.group(1) for m in _SKILL_PRUNED_MARKER_RE.finditer(text or "")))
 
 
@@ -817,7 +820,7 @@ def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
     for msg in turns:
         content = msg.get("content")
         text = _content_text_for_contains(content)
-        names += _extract_pruned_skill_names(text)
+        names += _extract_pruned_skill_names(text, role=msg.get("role"))
         if msg.get("role") == "user":
             names += skills_loaded_by_scaffold(text)
         elif msg.get("role") == "tool" and not _skill_view_failed(content) and not is_demoted_stub(text):

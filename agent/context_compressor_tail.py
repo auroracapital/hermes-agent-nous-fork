@@ -3,6 +3,7 @@ the Skill Safety Rule the compaction handoff carries whenever its transcript hol
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -68,6 +69,78 @@ def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str
             if isinstance(skill, str) and skill:
                 names[str(_tc_get(tc, "id") or "")] = skill
     return names
+
+
+def _retained_skill_body(text: str, requested: str) -> bool:
+    """Recognize main skill_view payloads, including qualified paths and plugin skills."""
+    from agent.skill_utils import SKILL_SUPPORT_DIRS
+
+    # Notices, plugin/LSP output and steer text follow the tool's JSON object after a blank line.
+    text = text.lstrip()
+    try:
+        result, end = json.JSONDecoder().raw_decode(text)
+    except (ValueError, RecursionError):
+        return False
+    suffix = text[end:]
+    if not isinstance(result, dict) or (suffix.strip() and not suffix.startswith("\n\n")):
+        return False
+    body, name = result.get("content"), result.get("name")
+    if result.get("success") is not True or "file" in result or result.get("truncated"):
+        return False
+    if not isinstance(body, str) or not body.strip():
+        return False
+    if not isinstance(name, str) or not name:
+        return False
+    directory, path = result.get("skill_dir"), result.get("path")
+    if requested.startswith("plugin:") and requested.count(":") == 2:
+        requested = requested.removeprefix("plugin:")
+    if ":" in requested and not path:
+        return name == requested and isinstance(directory, str) and bool(directory)
+    if not isinstance(path, str) or not path:
+        return False
+    # A namespace without a registered plugin falls back to a local category.
+    key = requested.replace(":", "/", 1)
+    path = path.replace("\\", "/")
+    leaf, parts = key.rsplit("/", 1)[-1], path.split("/")
+    if parts[-1] != "SKILL.md":  # the only other main file is a legacy flat <name>.md
+        return (directory is None and name == leaf and f"/{path}".endswith(f"/{key}.md")
+                and not SKILL_SUPPORT_DIRS.intersection(parts[:-1]))
+    if SKILL_SUPPORT_DIRS.intersection(parts[1:-2]):  # packaged inside another skill's support dir
+        return False
+    if isinstance(directory, str) and directory:
+        # External roots expose only leaf/SKILL.md. Directory names can differ from frontmatter.
+        resolved = "/" + directory.replace("\\", "/").rstrip("/")
+        if resolved.endswith("/" + key) and (resolved + "/SKILL.md").endswith("/" + path.lstrip("/")):
+            return True
+    if "/" in key:
+        return name == leaf and ("/" + path).endswith(f"/{key}/SKILL.md")
+    return name == key
+
+
+def unresolved_skill_markers(messages: list[dict[str, Any]]) -> list[str]:
+    """Keep marker order, clearing only earlier markers with a retained main skill body."""
+    from agent.context_compressor import _extract_pruned_skill_names, _json_dict, _tc_get
+    from agent.conversation_compression_scaffolding import _message_text
+
+    pending: dict[str, None] = {}
+    calls: dict[str, str] = {}
+    for row in messages:
+        if not isinstance(row, dict):
+            continue
+        text = _message_text(row)
+        if row.get("role") == "assistant":
+            calls.update(skill_view_names_by_call_id([row]))
+            for tc in row.get("tool_calls") or []:  # a file_path read never reloads the main body
+                if _json_dict(_tc_get(_tc_get(tc, "function", {}), "arguments")).get("file_path"):
+                    calls.pop(str(_tc_get(tc, "id") or ""), None)
+        elif row.get("role") == "tool":
+            call_id = str(row.get("tool_call_id") or "")
+            name = calls.pop(call_id, None) if call_id else None
+            if name and name in pending and _retained_skill_body(text, name):
+                del pending[name]
+        for name in _extract_pruned_skill_names(text, role=row.get("role")):
+            pending[name] = None
+    return list(pending)
 
 
 def reloaded_skill_to_keep(
