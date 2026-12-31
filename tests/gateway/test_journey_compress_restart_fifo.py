@@ -33,10 +33,13 @@ class CompactingModel(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         messages = body.get('messages', [])
         wire = json.dumps(messages)
+        # A variable system prompt can trip the limit one turn early, while PRESSURE_1
+        # is still in the protected tail. Only the conversation should drive overflow.
+        conversation = [m for m in messages if m['role'] != 'system']
         text = next((m.get('content', '') for m in reversed(messages) if m['role'] == 'user'), '')
         if messages:
             self.server.requests.append({'model': body.get('model'), 'text': str(text), 'wire': wire})
-        if body.get('model') == 'original' and len(wire) > 50000:
+        if body.get('model') == 'original' and len(json.dumps(conversation)) > 50000:
             payload = json.dumps({'error': {'message': "This model's maximum context length is 64000 tokens. "
                                                        'However, your messages resulted in 70000 tokens.',
                                             'type': 'invalid_request_error', 'code': 'context_length_exceeded'}}).encode()
