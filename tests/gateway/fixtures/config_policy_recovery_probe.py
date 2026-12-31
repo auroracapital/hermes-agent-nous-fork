@@ -11,6 +11,32 @@ from tests.gateway.fixtures.cli_launch_policy_probe import Model
 from tests.gateway.fixtures.local_recovery_probe import daemon, websocket, rpc
 
 
+def _check_persisted_keys(home, config, keys):
+    # backups/config/ holds byte-exact copies of config.yaml itself (last-known-good recovery,
+    # #109463); the invariant here is that the DAEMON never persists credentials elsewhere.
+    backups = home / 'backups' / 'config'
+    builds = home / 'cache' / 'uv' / 'builds-v0'
+    markers = [key.encode() for key in keys.values()]
+    leaks = []
+    # uv can remove its temporary build while we walk the tree. Require a complete
+    # pass, keeping any evidence already found. Never skip a cache directory.
+    for attempt in range(2):
+        for path in home.rglob('*'):
+            if path == config or backups in path.parents or not path.is_file():
+                continue
+            try:
+                data = path.read_bytes()
+            except FileNotFoundError:
+                if attempt or builds not in path.parents or not path.relative_to(builds).parts[0].startswith('.tmp'):
+                    raise
+                break
+            if any(marker in data for marker in markers):
+                leaks.append(str(path.relative_to(home)))
+        else:
+            break
+    assert not leaks, leaks
+
+
 def probe(tmp_path):
     root = Path(__file__).resolve().parents[3]
     home, user = tmp_path / 'state', tmp_path / 'user'
@@ -101,13 +127,7 @@ def probe(tmp_path):
             assert policies() == snapshots
         assert len(peer.requests) == 5, peer.requests
         assert peer.requests[-1]['auth'] == 'Bearer ' + keys['right'], peer.requests[-1]
-        # backups/config/ holds byte-exact copies of config.yaml itself (last-known-good recovery,
-        # #109463); the invariant here is that the DAEMON never persists credentials elsewhere.
-        backups = home / 'backups' / 'config'
-        leaks = [str(p.relative_to(home)) for p in home.rglob('*') if p.is_file() and p != config
-                 and backups not in p.parents
-                 and any(k.encode() in p.read_bytes() for k in keys.values())]
-        assert not leaks, leaks
+        _check_persisted_keys(home, config, keys)
         return {'pids': pids, 'requests': 4, 'concurrent_inline_keys': True, 'restart_actual_inference': True,
                 'frozen_endpoint_key': True, 'creation_retry_identity': True, 'changed_key_refused': True,
                 'durable_policy_redacted': True, 'original_config_unchanged_by_daemon': True}
