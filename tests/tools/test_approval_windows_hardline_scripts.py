@@ -262,9 +262,27 @@ def test_later_list_element_below_the_root_stays_approvable(cmd):
 ], ids=["cr", "space-cr", "cr-delete-verb", "cr-delete-operand", "cr-launcher"])
 def test_bare_cr_runs_scan_in_linear_time(command):
     # A bare CR starts a PowerShell statement; a run of them must not make each CR rescan the rest of the run.
-    start = time.perf_counter()
-    assert not detect_hardline_command(command)[0]
-    assert time.perf_counter() - start < 2
+    # Compare the scan with itself on half the input. A wall-clock limit also measures how
+    # busy the runner is: this scan is linear and takes about 1.1 s here, yet took 2.3 s on a
+    # loaded 4-vCPU runner. A scan that rescans the rest of the run for each CR is quadratic,
+    # so its time grows about fourfold when the input doubles, against about twofold for linear.
+    prefix, suffix = "Get-Date", "; x"
+    assert command.startswith(prefix) and command.endswith(suffix)
+    middle = command[len(prefix):-len(suffix)]
+    half = prefix + middle[: len(middle) // 2] + suffix
+
+    def scan_seconds(text):
+        best = float("inf")
+        for _ in range(3):
+            start = time.perf_counter()
+            assert not detect_hardline_command(text)[0]
+            best = min(best, time.perf_counter() - start)
+        return best
+
+    scan_seconds(half)  # warm up imports and caches before timing
+    half_seconds = scan_seconds(half)
+    full_seconds = scan_seconds(command)
+    assert full_seconds < 3 * half_seconds + 0.05, (half_seconds, full_seconds)
 
 
 @pytest.mark.parametrize("cmd", [
