@@ -114,6 +114,15 @@ def is_skill_attachment(text: str, requested_path: str, skill: str) -> bool:
     return len(file.parts) > 1
 
 
+def needs_skill_reload(content: str, path: str, skill: str, *, failed: bool) -> bool:
+    """A fallback summary preserves the earlier stub's verdict, even when the request is gone."""
+    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub
+
+    if _is_summary_stub(content):
+        return SKILL_PRUNED_MARKER_PREFIX in content
+    return not failed and not is_skill_attachment(content, path, skill)
+
+
 def _retained_skill_body(text: str, requested: str) -> bool:
     """Recognize main skill_view payloads, including qualified paths and plugin skills."""
     from agent.skill_utils import SKILL_SUPPORT_DIRS

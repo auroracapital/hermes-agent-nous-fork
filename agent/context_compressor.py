@@ -39,7 +39,7 @@ from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIF
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.context_compressor_tail import (
-    lean_tail_budget, is_demoted_stub, is_skill_attachment, skill_view_calls, tail_cut_pricer,
+    lean_tail_budget, is_demoted_stub, is_skill_attachment, needs_skill_reload, skill_view_calls, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
@@ -1623,11 +1623,7 @@ def _sum_skill_view(name, args, content, content_len, line_count):
     skill = args.get("name", "?")
     # Ghost-skill defense: any loaded body, however small, leaves the marker saying it is gone and how to reload.
     failed = _result_failure_suffix(content) or (" FAILED" if _skill_view_failed(content) else "")
-    # Re-summarizing a stub (fallback summary) keeps that stub's own verdict instead of re-deciding blind.
-    if _is_summary_stub(content):
-        keep = SKILL_PRUNED_MARKER_PREFIX in content
-    else:
-        keep = not failed and not is_skill_attachment(content, args.get("file_path", ""), str(skill))
+    keep = needs_skill_reload(content, args.get("file_path", ""), str(skill), failed=bool(failed))
     marker = " " + _skill_pruned_marker(str(skill)) if skill != "?" and keep else ""
     return f"[skill_view] name={skill}{failed} ({content_len:,} chars)" + marker
 
