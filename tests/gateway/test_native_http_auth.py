@@ -87,7 +87,10 @@ async def reject_ws(origin, token):
 def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
     with daemon(tmp_path) as (home, descriptor), httpx.Client(
             base_url=descriptor['api_origin'], trust_env=False) as client:
-        assert client.get('/api/config').status_code == 401
+        # The first HTTP request can wait for the dashboard's lazy import even after
+        # control reports ready. Only this read gets the startup budget on each boot.
+        cold_read = httpx.Timeout(5.0, read=20.0)
+        assert client.get('/api/config', timeout=cold_read).status_code == 401
         normal = {'Authorization': 'Bearer normal-http-owner'}
         assert client.get('/api/config', headers=normal).status_code == 200
         assert 'sibling-other' in client.get('/api/config?profile=other', headers=normal).text
@@ -160,7 +163,7 @@ def test_native_http_grants_are_single_use_and_bound_to_daemon(tmp_path):
     with daemon(tmp_path) as (home, descriptor), httpx.Client(
             base_url=descriptor['api_origin'], trust_env=False) as client:
         assert descriptor['instance_id'] != old_instance
-        assert client.get('/api/config', headers=headers(stale)).status_code == 401
+        assert client.get('/api/config', headers=headers(stale), timeout=cold_read).status_code == 401
         assert client.get('/api/config', headers=headers(ticket(home, descriptor))).status_code == 200
     print(json.dumps({'native_http': 'ordinary daemon config and profiles HTTP passed',
                       'replay_restart_purpose_origin_profile': 'rejected'}))
