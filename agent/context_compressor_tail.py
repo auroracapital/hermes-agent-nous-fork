@@ -3,7 +3,10 @@ the Skill Safety Rule the compaction handoff carries whenever its transcript hol
 
 from __future__ import annotations
 
+import json
 import re
+import posixpath
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
 # Demote tool results older than the newest N rounds so the tail budget binds
@@ -54,24 +57,175 @@ def _lean_recovery_stub(tool_name: str, content_len: int, session_id: str) -> st
     )
 
 
-def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str]:
-    """Map each ``skill_view`` tool-call id to the skill name it loaded."""
+def skill_view_calls(messages: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    """Keep the requested path too, since a later pass may see only a stub."""
     from agent.context_compressor import _json_dict, _tc_get
 
-    names: dict[str, str] = {}
+    calls: dict[str, tuple[str, str]] = {}
     for msg in messages:
         if msg.get("role") != "assistant":
             continue
         for tc in msg.get("tool_calls") or []:
             fn = _tc_get(tc, "function", {})
-            skill = _json_dict(_tc_get(fn, "arguments")).get("name") if _tc_get(fn, "name") == "skill_view" else None
+            if _tc_get(fn, "name") != "skill_view":
+                continue
+            args = _json_dict(_tc_get(fn, "arguments"))
+            skill = args.get("name")
             if isinstance(skill, str) and skill:
-                names[str(_tc_get(tc, "id") or "")] = skill
-    return names
+                calls[str(_tc_get(tc, "id") or "")] = (skill, str(args.get("file_path") or ""))
+    return calls
+
+
+def _skill_payload(text: str) -> dict[str, Any]:
+    # Notices, plugin/LSP output and steer text follow the tool's JSON object after a blank line.
+    text = text.lstrip()
+    try:
+        result, end = json.JSONDecoder().raw_decode(text)
+    except (ValueError, RecursionError):
+        return {}
+    suffix = text[end:]
+    if not isinstance(result, dict) or (suffix.strip() and not suffix.startswith("\n\n")):
+        return {}
+    return result
+
+
+def is_skill_attachment(text: str, requested_path: str, skill: str) -> bool:
+    """Prefer the actual result (flat skills ignore file_path), then the original request."""
+    result = _skill_payload(text)
+    path = requested_path
+    if result.get("success") is True:
+        path = result.get("file", "" if result.get("path") else requested_path)
+    if not isinstance(path, str) or not path:
+        return False
+
+    file = PurePosixPath(posixpath.normpath(path.replace("\\", "/")))
+    if file.name.casefold() != "skill.md":
+        return True
+    if file.is_absolute() or PureWindowsPath(file).is_absolute():
+        from agent.skill_utils import SKILL_SUPPORT_DIRS
+
+        # Match only a known support directory directly under this skill.
+        # Avoid probing historical paths on disk. Keep reminders for unknown aliases.
+        leaf = skill.replace(":", "/").rsplit("/", 1)[-1].casefold()
+        return file.parent.name.casefold() != leaf and any(
+            part.casefold() == leaf and file.parts[i + 1] in SKILL_SUPPORT_DIRS
+            for i, part in enumerate(file.parts[:-2])
+        )
+    return len(file.parts) > 1
+
+
+def needs_skill_reload(content: str, path: str, skill: str, *, failed: bool) -> bool:
+    """A fallback summary preserves the earlier stub's verdict, even when the request is gone."""
+    from agent.context_compressor import SKILL_PRUNED_MARKER_PREFIX, _is_summary_stub
+
+    if _is_summary_stub(content):
+        return SKILL_PRUNED_MARKER_PREFIX in content
+    return not failed and not is_skill_attachment(content, path, skill)
+
+
+def _retained_skill_body(text: str, requested: str) -> bool:
+    """Recognize main skill_view payloads, including qualified paths and plugin skills."""
+    from agent.skill_utils import SKILL_SUPPORT_DIRS
+
+    result = _skill_payload(text)
+    body, name = result.get("content"), result.get("name")
+    if result.get("success") is not True or "file" in result or result.get("truncated"):
+        return False
+    if not isinstance(body, str) or not body.strip():
+        return False
+    if not isinstance(name, str) or not name:
+        return False
+    directory, path = result.get("skill_dir"), result.get("path")
+    if requested.startswith("plugin:") and requested.count(":") == 2:
+        requested = requested.removeprefix("plugin:")
+    if ":" in requested and not path:
+        return name == requested and isinstance(directory, str) and bool(directory)
+    if not isinstance(path, str) or not path:
+        return False
+    # A namespace without a registered plugin falls back to a local category.
+    key = requested.replace(":", "/", 1)
+    path = path.replace("\\", "/")
+    leaf, parts = key.rsplit("/", 1)[-1], path.split("/")
+    if parts[-1] != "SKILL.md":  # the only other main file is a legacy flat <name>.md
+        return (directory is None and name == leaf and f"/{path}".endswith(f"/{key}.md")
+                and not SKILL_SUPPORT_DIRS.intersection(parts[:-1]))
+    if SKILL_SUPPORT_DIRS.intersection(parts[1:-2]):  # packaged inside another skill's support dir
+        return False
+    if isinstance(directory, str) and directory:
+        # External roots expose only leaf/SKILL.md. Directory names can differ from frontmatter.
+        resolved = "/" + directory.replace("\\", "/").rstrip("/")
+        if resolved.endswith("/" + key) and (resolved + "/SKILL.md").endswith("/" + path.lstrip("/")):
+            return True
+    if "/" in key:
+        return name == leaf and ("/" + path).endswith(f"/{key}/SKILL.md")
+    return name == key
+
+
+def unresolved_skill_markers(messages: list[dict[str, Any]]) -> list[str]:
+    """Keep marker order, clearing only earlier markers with a retained main skill body."""
+    from agent.context_compressor import _extract_pruned_skill_names
+    from agent.conversation_compression_scaffolding import _message_text
+
+    pending: dict[str, None] = {}
+    calls: dict[str, tuple[str, str]] = {}
+    for row in messages:
+        if not isinstance(row, dict):
+            continue
+        text = _message_text(row)
+        if row.get("role") == "assistant":
+            calls.update(skill_view_calls([row]))
+        elif row.get("role") == "tool":
+            call_id = str(row.get("tool_call_id") or "")
+            name, path = calls.pop(call_id, ("", ""))
+            if call_id and not path and name in pending and _retained_skill_body(text, name):
+                del pending[name]
+        for name in _extract_pruned_skill_names(text, role=row.get("role")):
+            pending[name] = None
+    return list(pending)
+
+
+def reloaded_skill_to_keep(
+    compressor: Any, originals: list[dict[str, Any]], plan: list[dict[str, Any]], tail_start: int,
+) -> int | None:
+    """Reserve one successful reload after the last handoff, only within the existing tail budget."""
+    from agent.context_compressor import _content_text_for_contains, _extract_pruned_skill_names
+
+    if len(originals) != len(plan):
+        return None
+    # Summary placement alternates between user and assistant. A tool result can quote either.
+    handoff = next((i for i in reversed(range(len(originals)))
+                    if originals[i].get("role") in {"user", "assistant"}
+                    and compressor._is_context_summary_message(originals[i])), None)
+    if handoff is None:
+        return None
+    marked = set(_extract_pruned_skill_names(_content_text_for_contains(originals[handoff].get("content"))))
+    if not marked:
+        return None
+    start = max(tail_start, handoff + 1)
+    skills = skill_view_calls(originals[start:])
+    for i in reversed(range(start, len(originals))):
+        row = originals[i]
+        call_id = str(row.get("tool_call_id") or "")
+        skill, path = skills.get(call_id, ("", ""))
+        if row.get("role") != "tool" or not call_id or path or skill not in marked:
+            continue
+        body = row.get("content")
+        if not isinstance(body, str) or not _retained_skill_body(body, skill):
+            continue
+        planned = plan[i].get("content")
+        if planned != body and (not isinstance(planned, str) or skill not in _extract_pruned_skill_names(planned)):
+            return None  # Do not undo deduplication or other rewrites.
+        # Price the actual call envelopes and provider fields too. Never expand an over-budget tail.
+        candidate = list(plan)
+        candidate[i] = row
+        price = compressor._tail_row_pricer(candidate)
+        cost = sum(price(j) for j in range(tail_start, len(candidate)))
+        return i if cost <= compressor.tail_token_budget else None
+    return None
 
 
 def demote_stale_tail_tools(
-    messages: list[dict[str, Any]], tail_start: int, session_id: str,
+    messages: list[dict[str, Any]], tail_start: int, session_id: str, *, keep_reload: int | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Demote tail tool results older than the newest ``_LEAN_TAIL_KEEP_TOOL_ROUNDS`` rounds to recovery stubs;
     skill-marker rows untouched. A demoted ``skill_view`` body carries the canonical reload marker, as its
@@ -83,7 +237,7 @@ def demote_stale_tail_tools(
     )
 
     rounds_seen = 0
-    protected: set[int] = set()
+    protected: set[int] = set() if keep_reload is None else {keep_reload}
     prev_idx = None
     for i in (i for i in range(len(messages) - 1, tail_start - 1, -1) if messages[i].get("role") == "tool"):
         rounds_seen += prev_idx is None or prev_idx - i > 1
@@ -93,7 +247,7 @@ def demote_stale_tail_tools(
         protected.add(i)
     result = list(messages)
     demoted = 0
-    skills: dict[str, str] | None = None
+    skills: dict[str, tuple[str, str]] | None = None
     for i in range(tail_start, len(messages)):
         msg = messages[i]
         content = msg.get("content")
@@ -102,8 +256,9 @@ def demote_stale_tail_tools(
         if len(content) < _LEAN_TAIL_DEMOTE_MIN_CHARS or SKILL_PRUNED_MARKER_PREFIX in content or _is_summary_stub(content):
             continue
         stub = _lean_recovery_stub(msg.get("tool_name") or "", len(content), session_id)
-        skills = skill_view_names_by_call_id(messages) if skills is None else skills
-        if (skill := skills.get(str(msg.get("tool_call_id") or ""))) and not _result_failure_suffix(content):
+        skills = skill_view_calls(messages) if skills is None else skills
+        skill, path = skills.get(str(msg.get("tool_call_id") or ""), ("", ""))
+        if skill and not _result_failure_suffix(content) and not is_skill_attachment(content, path, skill):
             stub += " " + _skill_pruned_marker(skill)
         result[i] = _rewritten(msg, stub)
         demoted += 1

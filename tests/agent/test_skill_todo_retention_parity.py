@@ -100,6 +100,201 @@ class TestPrunedSkillReloadNotice:
         assert "skill_view(name='hodle-design-system')" in notice
         assert "skill_view(name='frontend-design')" in notice
 
+    def test_only_a_matching_full_reload_clears_the_earlier_marker(self):
+        import json
+
+        payload = {"success": True, "name": "alpha", "content": "Instructions", "path": "alpha/SKILL.md"}
+        call = {"name": "skill_view", "arguments": json.dumps({"name": "alpha"})}
+        rows = [
+            {"role": "user", "content": _skill_pruned_marker("alpha")},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "function": call}]},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps(payload)},
+        ]
+        assert _pruned_skill_reload_notice(rows) == ""
+        rows[-1]["content"] += "\n\n[Tool loop warning: repeated read]"
+        rows.append({"role": "user", "content": _skill_pruned_marker("beta")})
+        notice = _pruned_skill_reload_notice(rows)
+        assert "skill_view(name='alpha')" not in notice
+        assert "skill_view(name='beta')" in notice
+        for change in ({"file": "references/a.md"}, {"success": False}, {"content": ""}, {"name": "other"}):
+            rows[2]["content"] = json.dumps({**payload, **change})
+            assert "skill_view(name='alpha')" in _pruned_skill_reload_notice(rows)
+        rows[2]["content"] = json.dumps(payload)
+        rows[2]["tool_call_id"] = "other"
+        assert "skill_view(name='alpha')" in _pruned_skill_reload_notice(rows)
+        rows[2]["tool_call_id"] = "c1"
+        rows.append({"role": "user", "content": _skill_pruned_marker("alpha")})
+        assert "skill_view(name='alpha')" in _pruned_skill_reload_notice(rows)
+
+    def test_category_and_plugin_reloads_use_their_own_result_shapes(self):
+        import json
+
+        for requested, result in (
+            ("cat/alpha", {"name": "alpha", "path": "cat/alpha/SKILL.md"}),
+            ("bundle:alpha", {"name": "bundle:alpha", "skill_dir": "/bundle/alpha"}),
+        ):
+            call = {"name": "skill_view", "arguments": json.dumps({"name": requested})}
+            payload = {"success": True, "content": "Instructions", **result}
+            rows = [
+                {"role": "user", "content": _skill_pruned_marker(requested)},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "function": call}]},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps(payload)},
+            ]
+            assert not _pruned_skill_reload_notice(rows), requested
+            rows[2]["content"] += "\n\n[Tool loop hard stop: repeated read]"
+            assert not _pruned_skill_reload_notice(rows), requested
+            for change in ({"file": "references/a.md"}, {"name": "other"}):
+                rows[2]["content"] = json.dumps({**payload, **change})
+                assert _pruned_skill_reload_notice(rows), requested
+            if requested == "cat/alpha":
+                rows[2]["content"] = json.dumps({**payload, "path": "other/alpha/SKILL.md"})
+                assert _pruned_skill_reload_notice(rows)
+
+    def test_resolved_directories_identify_real_reloads(self, tmp_path, monkeypatch):
+        import json
+
+        from agent import skill_utils
+        from tools import skills_tool
+
+        local, external = tmp_path / "skills", tmp_path / "extra"
+        monkeypatch.setattr(skills_tool, "SKILLS_DIR", local)
+        monkeypatch.setattr(skill_utils, "get_external_skills_dirs", lambda: [external])
+        for folder in (local / "ns" / "beta", external / "cat" / "alpha", local / "alias"):
+            folder.mkdir(parents=True)
+            label = "renamed" if folder.name == "alias" else folder.name
+            (folder / "SKILL.md").write_text(f"---\nname: {label}\ndescription: Test\n---\nRead me.", encoding="utf-8")
+        unresolved = []
+        for requested in ("cat/alpha", "ns:beta", "alias", "ns/beta"):
+            raw = skills_tool.skill_view(requested, preprocess=False)
+            assert json.loads(raw)["success"], raw
+            if requested == "ns/beta":
+                raw += "\n\n[SYSTEM NOTICE — iteration budget checkpoint] You have used 8 of 10 iterations."
+            call = {"name": "skill_view", "arguments": json.dumps({"name": requested})}
+            rows = [
+                {"role": "user", "content": _skill_pruned_marker(requested)},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "function": call}]},
+                {"role": "tool", "tool_call_id": "c1", "content": raw},
+            ]
+            if _pruned_skill_reload_notice(rows):
+                unresolved.append(requested)
+        assert not unresolved
+
+    def test_blank_line_suffixes_keep_a_complete_reload_but_not_broken_data(self):
+        import json
+
+        from agent.conversation_loop import RUN_BUDGET_WRAPUP_NOTICE
+        from agent.prompt_builder import format_steer_marker
+
+        payload = {"success": True, "name": "alpha", "content": "Instructions", "path": "alpha/SKILL.md"}
+        good = json.dumps(payload)
+        call = {"name": "skill_view", "arguments": json.dumps({"name": "alpha"})}
+        rows = [
+            {"role": "user", "content": _skill_pruned_marker("alpha")},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "function": call}]},
+            {"role": "tool", "tool_call_id": "c1", "content": good},
+        ]
+        suffixes = (
+            f"\n\n{RUN_BUDGET_WRAPUP_NOTICE}",
+            "\n\nLSP diagnostics introduced by this edit:\nERROR [1:1] {broken",
+            format_steer_marker("keep going"),
+        )
+        for suffix in suffixes:
+            rows[2]["content"] = good + suffix
+            assert not _pruned_skill_reload_notice(rows), suffix
+        for broken in (
+            good[:-1] + suffixes[0],
+            good + "trailing",
+            good + "\ntrailing",
+            good + good,
+            "note\n\n" + good,
+            json.dumps([payload]) + suffixes[0],
+            json.dumps({**payload, "success": False}) + suffixes[0],
+            json.dumps({**payload, "name": "other"}) + suffixes[0],
+        ):
+            rows[2]["content"] = broken
+            assert "skill_view(name='alpha')" in _pruned_skill_reload_notice(rows), broken
+
+    def test_legacy_flat_category_skill_reload_clears_its_marker(self, tmp_path, monkeypatch):
+        import json
+
+        from agent import skill_utils
+        from tools import skills_tool
+
+        local = tmp_path / "skills"
+        monkeypatch.setattr(skills_tool, "SKILLS_DIR", local)
+        monkeypatch.setattr(skill_utils, "get_external_skills_dirs", list)
+        (local / "cat").mkdir(parents=True)
+        (local / "cat" / "flat.md").write_text("---\nname: flat\ndescription: Test\n---\nRead me.", encoding="utf-8")
+        for requested in ("cat/flat", "cat:flat", "flat"):
+            raw = skills_tool.skill_view(requested, preprocess=False)
+            payload = json.loads(raw)
+            assert payload["success"] and payload["skill_dir"] is None, raw
+            call = {"name": "skill_view", "arguments": json.dumps({"name": requested})}
+            rows = [
+                {"role": "user", "content": _skill_pruned_marker(requested)},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "function": call}]},
+                {"role": "tool", "tool_call_id": "c1", "content": raw},
+            ]
+            assert not _pruned_skill_reload_notice(rows), requested
+            if requested == "flat":
+                continue
+            for change in (
+                {"path": "other/flat.md"}, {"path": "xcat/flat.md"}, {"name": "other"},
+                {"skill_dir": "/elsewhere"}, {"file": "references/a.md"},
+            ):
+                rows[2]["content"] = json.dumps({**payload, **change})
+                assert _pruned_skill_reload_notice(rows), (requested, change)
+
+    def test_partial_support_file_and_file_path_results_keep_the_reminder(self):
+        import json
+
+        def notice(requested, result, **arguments):
+            call = {"name": "skill_view", "arguments": json.dumps({"name": requested, **arguments})}
+            payload = {"success": True, "content": "Instructions", **result}
+            return _pruned_skill_reload_notice([
+                {"role": "user", "content": _skill_pruned_marker(requested)},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "function": call}]},
+                {"role": "tool", "tool_call_id": "c1", "content": json.dumps(payload)},
+            ])
+
+        mains = (
+            ("alpha", {"name": "alpha", "path": "alpha/SKILL.md"}),
+            ("alpha", {"name": "alpha", "path": "scripts/alpha/SKILL.md"}),
+            ("alpha", {"name": "alpha", "path": "cat/alpha.md", "skill_dir": None}),
+            ("cat/alpha", {"name": "alpha", "path": "cat/alpha.md", "skill_dir": None}),
+            ("bundle:alpha", {"name": "bundle:alpha", "skill_dir": "/bundle/alpha"}),
+        )
+        for requested, result in mains:
+            assert not notice(requested, result), result
+            assert not notice(requested, {**result, "truncated": False}), result
+            assert not notice(requested, result, file_path=None), result
+            assert notice(requested, {**result, "truncated": True}), result
+            assert notice(requested, result, file_path="references/a.md"), result
+        for path, skill_dir in (
+            ("alpha/references/a.md", "/skills/alpha"),
+            ("alpha/references/alpha.md", None),
+            ("references/alpha.md", None),
+            ("alpha/templates/alpha.md", None),
+            ("alpha/references/alpha/SKILL.md", None),
+            ("alpha/notes.md", None),
+            ("alpha.md", "/skills/alpha"),
+            ("alpha", None),
+        ):
+            assert notice("alpha", {"name": "alpha", "path": path, "skill_dir": skill_dir}), path
+
+    def test_tool_quotes_do_not_create_reload_tasks_or_enter_the_next_summary(self):
+        from agent.context_compressor import _collect_ghosted_skill_names
+        from agent.context_compressor_tail import _lean_recovery_stub
+
+        marker = _skill_pruned_marker("cat/alpha")
+        rows = [{"role": "tool", "content": f"E   AssertionError: expected no notice in {marker}"}]
+        assert not _pruned_skill_reload_notice(rows)
+        assert not _collect_ghosted_skill_names(rows)
+        for prefix in ("", "[skill_view] name=cat/alpha (120 chars) ", _lean_recovery_stub("skill_view", 120, "") + " "):
+            rows[0]["content"] = prefix + marker
+            assert _collect_ghosted_skill_names(rows) == ["cat/alpha"]
+            assert "cat/alpha" in _pruned_skill_reload_notice(rows)
+
     def test_collects_markers_from_pruned_tool_rows_in_tail(self):
         # A pruned skill_view row that survived inside the protected tail
         # carries the marker in tool-role content.

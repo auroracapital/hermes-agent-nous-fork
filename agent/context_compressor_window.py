@@ -7,7 +7,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from agent.context_compressor_tail import tail_cut_progress_floor
+from agent.context_compressor_tail import demote_stale_tail_tools, reloaded_skill_to_keep, tail_cut_progress_floor
 from agent.prepared_compaction import PreparedCompaction, PreparedSummary
 
 logger = logging.getLogger(__name__)
@@ -116,6 +116,17 @@ class CompactionWindowMixin:
         compress_start, compress_end = self._compress_window(plan)
         return plan, pruned_count, compress_start, compress_end
 
+    def _demote_stale_tail_tools(
+        self, messages: list[dict[str, Any]], tail_start: int, *, keep_reload: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Lean mode: demote stale tail tool results to recovery stubs (``demote_stale_tail_tools``)."""
+        result, demoted = demote_stale_tail_tools(
+            messages, tail_start, getattr(self, "_session_id", "") or "", keep_reload=keep_reload,
+        )
+        if demoted and not getattr(self, "quiet_mode", False):
+            logger.info("Lean tail: demoted %d stale tool result(s)", demoted)
+        return result
+
     def _commit_window(
         self, originals: list[dict[str, Any]], plan: list[dict[str, Any]], pruned_count: int, start: int, end: int,
     ) -> tuple[list[dict[str, Any]], int]:
@@ -127,6 +138,12 @@ class CompactionWindowMixin:
         from tools.tool_result_storage import archive_compaction_drops
 
         session_id = getattr(self, "_session_id", "") or ""
+        lean = getattr(self, "tail_mode", "lean") == "lean"
+        keep_reload = reloaded_skill_to_keep(self, originals, plan, end) if lean else None
+        if pruned_count and keep_reload is not None and plan[keep_reload].get("content") != originals[keep_reload].get("content"):
+            plan = list(plan)
+            plan[keep_reload] = originals[keep_reload]
+            pruned_count -= 1
         if pruned_count:
             plan, _written, kept = archive_compaction_drops(originals, plan, session_id)
             pruned_count -= kept
@@ -138,8 +155,8 @@ class CompactionWindowMixin:
                 logger.warning("compaction: %d summarized tool result(s) could not be archived (disk full or "
                                "read-only home); only the summary and the session store keep them", failed)
             pruned_count += offloaded
-        if getattr(self, "tail_mode", "lean") == "lean":
-            plan = self._demote_stale_tail_tools(plan, end)
+        if lean:
+            plan = self._demote_stale_tail_tools(plan, end, keep_reload=keep_reload)
         return plan, pruned_count
 
     def _assemble_with_archive_list(

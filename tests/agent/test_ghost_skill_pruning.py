@@ -22,6 +22,8 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent.context_compressor import (
     SKILL_PRUNED_MARKER_PREFIX,
     SUMMARY_PREFIX,
@@ -67,8 +69,76 @@ def _skill_view_pair(call_id, skill_name, size=6000):
         },
     ]
 
+
+def _guide_reload(call_id, size=3072):
+    pair = _skill_view_pair(call_id, "guide", size)
+    pair[1]["content"] = json.dumps({
+        "success": True, "name": "guide", "path": "guide/SKILL.md", "content": pair[1]["content"],
+    })
+    return pair
+
+
 class TestSkillPrunedMarkerEmit:
     """Marker emit — patterns adapted from PR #32375 (@LeonSGP43)."""
+
+    @pytest.mark.parametrize("path", [
+        "references/api.md", "references/SKILL.md", "/srv/skills/guide/references/SKILL.md",
+        "/srv/skills/guide/templates/chapter/SKILL.md",
+    ])
+    def test_attachment_stays_unmarked_across_repeated_compaction(self, path):
+        pair = _skill_view_pair("ref", "guide")
+        args = json.dumps({"name": "guide", "file_path": path})
+        pair[0]["tool_calls"][0]["function"]["arguments"] = args
+        body = json.dumps({"success": True, "file": path, "content": "x" * 3000})
+        stub = _summarize_tool_result("skill_view", args, body)
+        for text in (stub, "[Duplicate tool output — same content as a more recent call]", body[:100]):
+            pair[1]["content"] = text
+            assert not _collect_ghosted_skill_names(pair)
+            assert _skill_pruned_marker("guide") not in _summarize_tool_result("skill_view", args, text)
+
+    @pytest.mark.parametrize("path", [
+        "SKILL.md", "./SKILL.md", "/srv/skills/guide/SKILL.md", "C:/skills/guide/SKILL.md",
+        "/srv/skills/scripts/guide/SKILL.md", "/assets/skills/guide/SKILL.md",
+        "/srv/skills/guide/guide-v2/SKILL.md", "legacy",
+    ])
+    def test_main_file_loss_still_marks_an_explicit_file_read(self, path):
+        pair = _guide_reload("explicit")
+        args = json.dumps({"name": "guide", "file_path": path})
+        pair[0]["tool_calls"][0]["function"]["arguments"] = args
+        result = json.loads(pair[1]["content"])
+        if path == "legacy":  # flat skills ignore file_path
+            result.update(path="guide.md", skill_dir=None)
+        else:
+            del result["path"]
+            result["file"] = path
+        pair[1]["content"] = json.dumps(result)
+        assert _collect_ghosted_skill_names(pair) == ["guide"]
+        pair[1]["content"] = _summarize_tool_result("skill_view", args, pair[1]["content"])
+        assert _skill_pruned_marker("guide") in pair[1]["content"]
+        assert _collect_ghosted_skill_names(pair) == ["guide"]
+        assert _skill_pruned_marker("guide") in _summarize_tool_result("skill_view", args, pair[1]["content"])
+
+    def test_support_file_loss_does_not_mark_the_main_instructions_as_missing(self):
+        from agent.conversation_compression import _pruned_skill_reload_notice
+
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        extra = _skill_view_pair("ref", "guide")
+        args = json.dumps({"name": "guide", "file_path": "references/api.md"})
+        extra[0]["tool_calls"][0]["function"]["arguments"] = args
+        extra[1]["content"] = json.dumps({"success": True, "file": "references/api.md", "content": "x" * 3000})
+        c = _make_compressor(tail_mode="lean")
+        c.tail_token_budget = 10000
+        original = [handoff] + _guide_reload("main") + extra
+        for i in range(7):
+            original.extend([{"role": "assistant", "content": "checking"},
+                             {"role": "tool", "tool_call_id": str(i), "content": "checked"}])
+        rows, _ = c._commit_window(original, list(original), 0, 0, 1)
+        assert rows[2]["content"] == original[2]["content"]
+        assert rows[4]["content"] != original[4]["content"]
+        assert not _pruned_skill_reload_notice(rows)
+        assert _pruned_skill_reload_notice([handoff] + rows[3:])
+        assert not _collect_ghosted_skill_names(extra)
+        assert _skill_pruned_marker("guide") not in _summarize_tool_result("skill_view", args, extra[1]["content"])
 
     def test_skill_view_summary_marks_pruned_content(self):
         summary = _summarize_tool_result(
@@ -153,6 +223,79 @@ class TestProtectedSkillPrune:
         skill_row = result[11]
         assert skill_row["content"].startswith("# fresh-skill instructions")
         assert SKILL_PRUNED_MARKER_PREFIX not in skill_row["content"]
+
+    @pytest.mark.parametrize("role", ["user", "assistant", "tool"])
+    def test_reloaded_skill_survives_the_next_compaction_only_when_it_fits(self, role):
+        c = _make_compressor(tail_mode="lean")
+        handoff = {"role": role, "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        original = [handoff] + _guide_reload("reload")
+        # Older than the six recent tool rounds. The call still belongs to the retained tail.
+        for i in range(7):
+            original.extend([{"role": "assistant", "content": "checking"},
+                             {"role": "tool", "tool_call_id": str(i), "content": "checked"}])
+        for budget, fits in [(10000, True), (100, False)]:
+            c.tail_token_budget = budget
+            plan = list(original)
+            plan[2] = {**original[2], "content": _summarize_tool_result(
+                "skill_view", '{"name":"guide"}', original[2]["content"])}
+            rows, _ = c._commit_window(original, plan, 1, 0, 1)
+            if fits and role != "tool":
+                assert rows[2]["content"] == original[2]["content"]
+            else:
+                assert _skill_pruned_marker("guide") in rows[2]["content"]
+
+    @pytest.mark.parametrize("later", ["file_path", "truncated", "wrong_name"])
+    def test_later_partial_read_does_not_displace_a_complete_reload(self, later):
+        c = _make_compressor(tail_mode="lean")
+        c.tail_token_budget = 10000
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        extra = _guide_reload("later", 2000)
+        result = json.loads(extra[1]["content"])
+        if later == "file_path":
+            extra[0]["tool_calls"][0]["function"]["arguments"] = json.dumps({
+                "name": "guide", "file_path": "references/api.md",
+            })
+        elif later == "truncated":
+            result["truncated"] = True
+        else:
+            result["name"] = "other"
+        extra[1]["content"] = json.dumps(result)
+        original = [handoff] + _guide_reload("main") + extra
+        for i in range(7):
+            original.extend([{"role": "assistant", "content": "checking"},
+                             {"role": "tool", "tool_call_id": str(i), "content": "checked"}])
+        rows, _ = c._commit_window(original, list(original), 0, 0, 1)
+        assert rows[2]["content"] == original[2]["content"]
+        assert rows[4]["content"] != original[4]["content"]
+
+    def test_reload_budget_includes_a_handoff_inside_the_retained_tail(self):
+        c = _make_compressor(tail_mode="lean")
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        original = [{"role": "user", "content": "before"}, handoff] + _guide_reload("reload")
+        price = c._tail_row_pricer(original)
+        c.tail_token_budget = price(2) + price(3)  # Only the tool pair fits by itself.
+        plan = list(original)
+        plan[3] = {**original[3], "content": _summarize_tool_result(
+            "skill_view", '{"name":"guide"}', original[3]["content"])}
+        rows, _ = c._commit_window(original, plan, 1, 0, 1)
+        assert _skill_pruned_marker("guide") in rows[3]["content"]
+
+    def test_lean_tail_keeps_only_the_latest_successful_reload(self):
+        c = _make_compressor(tail_mode="lean")
+        c.tail_token_budget = 10000
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        original = [handoff] + _guide_reload("first", 2000) + _guide_reload("last", 3000)
+        original.extend(_skill_view_pair("unmarked", "other"))
+        original.extend(_skill_view_pair("failed", "guide"))
+        original[-1]["content"] = json.dumps({"success": False, "error": "unavailable"})
+        for i in range(7):
+            original.extend([{"role": "assistant", "content": "checking"},
+                             {"role": "tool", "tool_call_id": str(i), "content": "checked"}])
+        rows, _ = c._commit_window(original, list(original), 0, 0, 1)
+        assert _skill_pruned_marker("guide") in rows[2]["content"]
+        assert rows[4]["content"] == original[4]["content"]
+        assert _skill_pruned_marker("other") in rows[6]["content"]
+        assert rows[8] == original[8]
 
     def test_pressure_demotion_overrides_skill_protection(self):
         """Pass-4 must still demote protected skill bodies (#61932 guard)."""
