@@ -695,6 +695,12 @@ def _hand_back_pending(pending: tuple[Optional[Path], str, str, Optional[bool]])
                                         True)[1]) is True
 
 
+def has_pending_hand_backs() -> bool:
+    """A failed return leaves a claimed child invisible to the per-profile candidate scan."""
+    with _PENDING_HAND_BACKS_LOCK:
+        return bool(_PENDING_HAND_BACKS)
+
+
 def retry_hand_backs() -> None:
     """Scheduler tick: retry each queued hand-back once, keeping only the ones that still failed."""
     with _PENDING_HAND_BACKS_LOCK:
