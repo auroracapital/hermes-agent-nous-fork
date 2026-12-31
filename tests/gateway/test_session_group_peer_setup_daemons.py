@@ -97,11 +97,16 @@ def test_a_setup_stopped_between_its_steps_leaves_a_visible_member_that_running_
             assert setup['grant'] not in str(refused)
             assert await routes(home_ws) == []
 
-    async def register_after_the_member_gateway_restarts(home_desc):
+    async def register_after_the_member_gateway_restarts(home_desc, restarted_desc):
+        # Local clients can connect while the API adapter is queued for its first retry (30s).
+        # Wait for the original endpoint before the single registration attempt.
+        async with websocket(g.target, restarted_desc) as target_ws:
+            link = await _room_link(target_ws, timeout=60)
+            assert link['endpoint']['url'] == setup['url']
         async with websocket(g.home, home_desc) as home_ws:
             # The grant outlives its gateway's restart: registering it again seats the member.
             registered = await register(home_ws, setup['grant'])
-            assert registered['result']['registered'], registered
+            assert registered.get('result', {}).get('registered'), registered.get('error', {}).get('message')
             assert await routes(home_ws) == [{'room_id': 'linked', 'member_id': 'reviewer', 'status': 'ready'}]
             await _send(home_ws, 'ask', '@reviewer PEER_PROOF')
             held, release = g.target_model.gates['tool']
@@ -135,5 +140,5 @@ def test_a_setup_stopped_between_its_steps_leaves_a_visible_member_that_running_
             home_proc.kill()
         with daemon(g.root, g.home, g.home_env, barrier=False) as (_, home_desc):
             asyncio.run(run_again_with_the_member_gateway_away(home_desc, target_desc, target_proc))
-            with daemon(g.root, g.target, g.target_env, barrier=False):
-                asyncio.run(register_after_the_member_gateway_restarts(home_desc))
+            with daemon(g.root, g.target, g.target_env, barrier=False) as (_, restarted_desc):
+                asyncio.run(register_after_the_member_gateway_restarts(home_desc, restarted_desc))
