@@ -70,8 +70,48 @@ def skill_view_names_by_call_id(messages: list[dict[str, Any]]) -> dict[str, str
     return names
 
 
+def reloaded_skill_to_keep(
+    compressor: Any, originals: list[dict[str, Any]], plan: list[dict[str, Any]], tail_start: int,
+) -> int | None:
+    """Reserve one successful reload after the last handoff, only within the existing tail budget."""
+    from agent.context_compressor import (
+        _content_text_for_contains, _extract_pruned_skill_names, _is_summary_stub, _skill_view_failed,
+    )
+
+    if len(originals) != len(plan):
+        return None
+    handoff = next((i for i in reversed(range(len(originals)))
+                    if originals[i].get("role") == "user" and compressor._is_context_summary_message(originals[i])), None)
+    if handoff is None:
+        return None
+    marked = set(_extract_pruned_skill_names(_content_text_for_contains(originals[handoff].get("content"))))
+    if not marked:
+        return None
+    start = max(tail_start, handoff + 1)
+    skills = skill_view_names_by_call_id(originals[start:])
+    for i in reversed(range(start, len(originals))):
+        row = originals[i]
+        call_id = str(row.get("tool_call_id") or "")
+        skill = skills.get(call_id)
+        if row.get("role") != "tool" or not call_id or skill not in marked:
+            continue
+        body = row.get("content")
+        if not isinstance(body, str) or not body or _skill_view_failed(body) or _is_summary_stub(body):
+            continue
+        planned = plan[i].get("content")
+        if planned != body and (not isinstance(planned, str) or skill not in _extract_pruned_skill_names(planned)):
+            return None  # Do not undo deduplication or other rewrites.
+        # Price the actual call envelopes and provider fields too. Never expand an over-budget tail.
+        candidate = list(plan)
+        candidate[i] = row
+        price = compressor._tail_row_pricer(candidate)
+        cost = sum(price(j) for j in range(start, len(candidate)))
+        return i if cost <= compressor.tail_token_budget else None
+    return None
+
+
 def demote_stale_tail_tools(
-    messages: list[dict[str, Any]], tail_start: int, session_id: str,
+    messages: list[dict[str, Any]], tail_start: int, session_id: str, *, keep_reload: int | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Demote tail tool results older than the newest ``_LEAN_TAIL_KEEP_TOOL_ROUNDS`` rounds to recovery stubs;
     skill-marker rows untouched. A demoted ``skill_view`` body carries the canonical reload marker, as its
@@ -83,7 +123,7 @@ def demote_stale_tail_tools(
     )
 
     rounds_seen = 0
-    protected: set[int] = set()
+    protected: set[int] = set() if keep_reload is None else {keep_reload}
     prev_idx = None
     for i in (i for i in range(len(messages) - 1, tail_start - 1, -1) if messages[i].get("role") == "tool"):
         rounds_seen += prev_idx is None or prev_idx - i > 1

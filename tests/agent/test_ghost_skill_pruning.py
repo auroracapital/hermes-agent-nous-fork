@@ -154,6 +154,42 @@ class TestProtectedSkillPrune:
         assert skill_row["content"].startswith("# fresh-skill instructions")
         assert SKILL_PRUNED_MARKER_PREFIX not in skill_row["content"]
 
+    def test_reloaded_skill_survives_the_next_compaction_only_when_it_fits(self):
+        c = _make_compressor(tail_mode="lean")
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        original = [handoff] + _skill_view_pair("reload", "guide", size=3072)
+        # Older than the six recent tool rounds. The call still belongs to the retained tail.
+        for i in range(7):
+            original.extend([{"role": "assistant", "content": "checking"},
+                             {"role": "tool", "tool_call_id": str(i), "content": "checked"}])
+        for budget, fits in [(10000, True), (100, False)]:
+            c.tail_token_budget = budget
+            plan = list(original)
+            plan[2] = {**original[2], "content": _summarize_tool_result(
+                "skill_view", '{"name":"guide"}', original[2]["content"])}
+            rows, _ = c._commit_window(original, plan, 1, 0, 1)
+            if fits:
+                assert rows[2]["content"] == original[2]["content"]
+            else:
+                assert _skill_pruned_marker("guide") in rows[2]["content"]
+
+    def test_lean_tail_keeps_only_the_latest_successful_reload(self):
+        c = _make_compressor(tail_mode="lean")
+        c.tail_token_budget = 10000
+        handoff = {"role": "user", "content": SUMMARY_PREFIX + "\n" + _skill_pruned_marker("guide")}
+        original = [handoff] + _skill_view_pair("first", "guide", 2000) + _skill_view_pair("last", "guide", 3000)
+        original.extend(_skill_view_pair("unmarked", "other"))
+        original.extend(_skill_view_pair("failed", "guide"))
+        original[-1]["content"] = json.dumps({"success": False, "error": "unavailable"})
+        for i in range(7):
+            original.extend([{"role": "assistant", "content": "checking"},
+                             {"role": "tool", "tool_call_id": str(i), "content": "checked"}])
+        rows, _ = c._commit_window(original, list(original), 0, 0, 1)
+        assert _skill_pruned_marker("guide") in rows[2]["content"]
+        assert rows[4]["content"] == original[4]["content"]
+        assert _skill_pruned_marker("other") in rows[6]["content"]
+        assert rows[8] == original[8]
+
     def test_pressure_demotion_overrides_skill_protection(self):
         """Pass-4 must still demote protected skill bodies (#61932 guard)."""
         c = _make_compressor()
