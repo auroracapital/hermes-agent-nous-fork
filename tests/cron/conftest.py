@@ -13,10 +13,29 @@ inside the test, which overrides this fixture's value for that scope.
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+
+
+@pytest.fixture
+def loop_thread():
+    """Expose the adapter loop only after it has processed its first callback."""
+    loop = asyncio.new_event_loop()
+    started = threading.Event()
+    loop.call_soon(started.set)
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    try:
+        assert started.wait(5), "adapter loop did not start"
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(5)
+        assert not thread.is_alive()
+        loop.close()
 
 
 @pytest.fixture()
