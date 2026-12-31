@@ -47,9 +47,12 @@ class CompactingModel(BaseHTTPRequestHandler):
         if body.get('model') == 'original' and 'SUMMARY_RETAINED_FACTS' in wire and not self.server.blocked.is_set():
             self.server.blocked.set()
             self.server.release.wait(60)
-        # Only the pressure turns are large: the followers must not trigger a second compaction.
+        # The gateway also counts the system prompt before contacting this model. Keep the
+        # first reply short so PRESSURE_1 can age out of the protected tail before either
+        # limit is reached. Followers must not trigger a second compaction.
+        large = str(text).startswith('PRESSURE_') and not str(text).startswith('PRESSURE_0 ')
         reply = 'SUMMARY_RETAINED_FACTS' if body.get('model') == 'summary' else (
-            'ACK_' + str(text)[:40] + (' ' + 'historical detail ' * 700 if str(text).startswith('PRESSURE_') else ''))
+            'ACK_' + str(text)[:40] + (' ' + 'historical detail ' * 750 if large else ''))
         message = {'role': 'assistant', 'content': reply}
         payload = json.dumps({'id': 'local', 'model': body.get('model'), 'choices': [
             {'index': 0, 'message': message, 'finish_reason': 'stop'}],
@@ -79,6 +82,8 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)
     user.mkdir()
+    if restart == 'crash':  # Exercise preflight with a longer system prompt too.
+        (home / 'SOUL.md').write_text('Test instructions. ' * 400)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), CompactingModel)
     peer.requests = []
     peer.blocked, peer.release = threading.Event(), threading.Event()
@@ -131,8 +136,10 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
             sid = (await call(ws, 'session.create', source='cli', request_id='journey', model='original',
                               provider='custom', base_url=url, toolsets=[], cwd=str(home)))['session_id']
             before['sid'] = sid
+            # User requests are carried into the handoff. Keep them short so the summary
+            # and protected tail still fit with the longer prompt after the restart.
             for i in range(12):
-                params = dict(session_id=sid, input_id=f'pressure-{i}', text=f'PRESSURE_{i} ' + 'keep these facts ' * 100)
+                params = dict(session_id=sid, input_id=f'pressure-{i}', text=f'PRESSURE_{i} ' + 'keep these facts ' * 10)
                 accepted = await call(ws, 'prompt.submit', **params)
                 await wait_rows(lambda: peer.blocked.is_set() or any(
                     r['admission_id'] == accepted['admission_id'] and r['status'] == 'terminal' for r in admissions()))
@@ -140,6 +147,7 @@ def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_pat
                     break
             else:
                 raise AssertionError('automatic compression never published')
+            assert i >= 4, 'compression triggered before enough history accumulated'
             compacting = params
             children = rows('SELECT id FROM sessions WHERE parent_session_id=?', (sid,))
             assert len(children) == 1, children
