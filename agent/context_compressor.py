@@ -39,7 +39,7 @@ from agent.context_compressor_prompt_rules import EPISTEMIC_STANCE_RULE, UNVERIF
 from agent.context_compressor_typed_input import TYPED_TURNS_POINTER, typed_summary_messages
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
 from agent.context_compressor_tail import (
-    lean_tail_budget, is_demoted_stub, skill_view_names_by_call_id, tail_cut_pricer,
+    lean_tail_budget, is_demoted_stub, is_skill_attachment, skill_view_calls, tail_cut_pricer,
     elide_keeping_skill_safety_rule, with_skill_safety_rule, without_skill_safety_rule, tail_cut_progress_floor,
 )
 from agent.context_compressor_telemetry import CompressionTelemetryMixin
@@ -815,7 +815,7 @@ def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
     """Skills about to be lost in compaction, whatever their size: marked or plain ``skill_view`` stubs, raw
     ``skill_view`` bodies, and skills a ``/skill``, bundle or auto-load turn carried inline."""
     from agent.skill_commands import skills_loaded_by_scaffold
-    call_id_to_skill = skill_view_names_by_call_id(turns)
+    calls = skill_view_calls(turns)
     names: list[str] = []
     for msg in turns:
         content = msg.get("content")
@@ -824,7 +824,9 @@ def _collect_ghosted_skill_names(turns: list[dict[str, Any]]) -> list[str]:
         if msg.get("role") == "user":
             names += skills_loaded_by_scaffold(text)
         elif msg.get("role") == "tool" and not _skill_view_failed(content) and not is_demoted_stub(text):
-            names.append(call_id_to_skill.get(str(msg.get("tool_call_id") or ""), ""))
+            skill, path = calls.get(str(msg.get("tool_call_id") or ""), ("", ""))
+            if skill and not is_skill_attachment(text, path, skill):
+                names.append(skill)
     return [name for name in dict.fromkeys(names) if name]
 
 
@@ -1622,7 +1624,10 @@ def _sum_skill_view(name, args, content, content_len, line_count):
     # Ghost-skill defense: any loaded body, however small, leaves the marker saying it is gone and how to reload.
     failed = _result_failure_suffix(content) or (" FAILED" if _skill_view_failed(content) else "")
     # Re-summarizing a stub (fallback summary) keeps that stub's own verdict instead of re-deciding blind.
-    keep = SKILL_PRUNED_MARKER_PREFIX in content if _is_summary_stub(content) else not failed
+    if _is_summary_stub(content):
+        keep = SKILL_PRUNED_MARKER_PREFIX in content
+    else:
+        keep = not failed and not is_skill_attachment(content, args.get("file_path", ""), str(skill))
     marker = " " + _skill_pruned_marker(str(skill)) if skill != "?" and keep else ""
     return f"[skill_view] name={skill}{failed} ({content_len:,} chars)" + marker
 
