@@ -53,6 +53,16 @@ def profile_has_active_loop(profile_home: Path) -> bool:
     return _gate(profile_home, store_has_active_loop)
 
 
+def profile_has_auto_resume_work(profile_home: Path) -> bool:
+    from tools.delegate_tool_resumable import has_pending_hand_backs
+
+    # Hand-backs are process-wide. Keep the normal tick until they have been retried.
+    # The candidate list includes expired children still owed a report even with auto-resume off.
+    return has_pending_hand_backs() or _gate(
+        profile_home, lambda store: bool(store.coordination.list_auto_resume_candidates())
+    )
+
+
 def profile_has_pending_handoff(profile_home: Path) -> bool:
     return _gate(profile_home, lambda store: store.coordination.has_pending_handoffs())
 

@@ -1,6 +1,5 @@
 """Real cron router/queue with local transport doubles; no external network."""
 import asyncio
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -8,26 +7,6 @@ import pytest
 from cron import delivery_queue, scheduler
 from cron.scheduler_delivery import _deliver_result
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-
-
-@pytest.fixture
-def loop_thread():
-    loop = asyncio.new_event_loop()
-    started = threading.Event()
-
-    def run():
-        asyncio.set_event_loop(loop)
-        loop.call_soon(started.set)
-        loop.run_forever()
-
-    thread = threading.Thread(target=run)
-    thread.start()
-    assert started.wait(5)
-    yield loop
-    loop.call_soon_threadsafe(loop.stop)
-    thread.join(5)
-    assert not thread.is_alive()
-    loop.close()
 
 
 @pytest.mark.parametrize("lane", ["native", "relay", "native-fallback", "relay-failure", "standalone", "standalone-async"])
