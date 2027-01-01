@@ -84,6 +84,9 @@ def seed_offline_models_dev(home):
 
 @contextmanager
 def daemon(root, home, env, *, barrier, fixture='local_recovery_daemon.py'):
+    # Scrubbed child environments drop the suite's opt-out. A detached plugin
+    # installer would keep writing to the temporary home after daemon shutdown.
+    env = {**env, 'HERMES_DISABLE_LAZY_INSTALLS': '1'}
     seed_offline_models_dev(env.get('HERMES_HOME', home))
     command = [sys.executable, str(root / 'tests/gateway/fixtures' / fixture)] if barrier else [sys.executable, '-m', 'gateway.run']
     with (home / ('first.log' if barrier else 'restart.log')).open('w+') as log:
