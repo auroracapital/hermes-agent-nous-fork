@@ -29,6 +29,31 @@ def media_root(tmp_path):
 # =========================================================================
 
 class TestPruneSessions:
+    @pytest.mark.parametrize("automatic", [True, False])
+    def test_empty_prune_skips_receipts_and_reclaims_expired_markers(self, db, store, media_root, automatic):
+        from persistence.sqlite.conversation._store.local import POLICY_PREFIX
+        from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+
+        create_session(db, session_id="recent", source="cron")
+        end_session(db, "recent", end_reason="done")
+        marker = RETIRED_PREFIX + "expired"
+        store.state_meta.set(marker, '{"retired_at": 1, "expires": true}')
+        statements = []
+        db._conn.set_trace_callback(statements.append)
+        try:
+            result = store.maintenance.prune_sessions(
+                older_than_days=180, exclude_active_write_guards=automatic, media_root=media_root)
+        finally:
+            db._conn.set_trace_callback(None)
+
+        assert result.count == 0 and result.deleted_ids == ()
+        assert store.state_meta.get(marker) is None
+        assert get_session(db, "recent") is not None
+        assert any("state_meta" in sql.lower() for sql in statements)
+        assert not any(POLICY_PREFIX in sql for sql in statements)
+        if automatic:
+            assert not any("from sessions" in sql.lower() for sql in statements)
+
     def test_prune_old_ended_sessions(self, db, store, media_root):
         # Create and end an "old" session
         create_session(db, session_id="old", source="cli")
