@@ -270,6 +270,9 @@ def _fleet(monkeypatch, tmp_path, *, current, labels, located,
     monkeypatch.setattr(
         gw, "legacy_launchd_labels_for_install", lambda exclude=(): list(legacy_labels)
     )
+    # Synthetic PIDs can belong to real processes on the runner. These fixtures
+    # model no surviving gateway holding a pending restart after the fake drain.
+    monkeypatch.setattr("hermes_cli.update_cmd_fleet._signalled_identity", lambda pid: None)
     monkeypatch.setattr(gw, "_locate_launchd_gateway_service", fake_locate)
     monkeypatch.setattr(gw, "_launchd_service_registered", fake_registered)
     monkeypatch.setattr(

@@ -184,9 +184,22 @@ async def _events(ws, kind, count=1, timeout=60):
 
 async def _room_link(ws, timeout=30):
     """The member gateway's room_link once its API server is up."""
-    return await _wait_rpc(ws, 'groups.capabilities',
-                          lambda result: result['room_link'] if result['room_link']['enabled'] else None,
-                          timeout=timeout)
+    reason = 'no_reply'
+
+    def ready(result):
+        nonlocal reason
+        link = result['room_link']
+        if link['enabled']:
+            return link
+        # Only retain the readiness code, never the full capabilities or catalog.
+        reason = link.get('reason', 'unknown')
+        return None
+
+    try:
+        return await _wait_rpc(ws, 'groups.capabilities', ready, timeout=timeout)
+    except (AssertionError, TimeoutError) as exc:
+        exc.add_note(f'Last room_link readiness reason: {reason}')
+        raise
 
 
 async def _send(ws, event_id, text):
