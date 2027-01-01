@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 
@@ -125,9 +126,13 @@ def test_minted_launcher_shebang_carries_the_launcher_dir_placeholder(payload_tr
     wrapper = _render_wrapper(tmp_path)
     _mint(payload_tree["bin"], wrapper, [{"name": "hermes", "module": "hermes_cli.main", "func": "main"}])
     exe = payload_tree["bin"] / "hermes.exe"
-    blob = exe.read_bytes()
-    shebang = blob[blob.rfind(b"#!"):]
-    assert shebang.startswith(b"#!<launcher_dir>\\..\\tools\\py-1\\python.exe\n"), shebang[:60]
+    # The embedded ZIP can itself contain b"#!" (e.g. in its DOS timestamp).
+    # Distlib places the interpreter line immediately before the archive.
+    with ZipFile(exe) as archive:
+        start = archive.getinfo("__main__.py").header_offset
+    prefix = exe.read_bytes()[:start]
+    shebang = prefix[prefix.rfind(b"#!"):]
+    assert shebang == b"#!<launcher_dir>\\..\\tools\\py-1\\python.exe\n", shebang[:60]
 
 
 def test_minted_launcher_runs_relocated_and_forwards_exit_code(payload_tree, tmp_path):
