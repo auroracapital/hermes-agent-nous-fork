@@ -838,7 +838,8 @@ async def settle_gateway_runtime(runner, budget=None, reason=None):
     from gateway.session_acp_lifecycle import end_idle_acp_sessions
     for authority in _authorities(runner):
         try:
-            end_idle_acp_sessions(authority)
+            # Session bookkeeping performs synchronous database reads and writes.
+            await asyncio.to_thread(end_idle_acp_sessions, authority)
         except Exception:
             # Best-effort bookkeeping: a store that cannot answer must not abort the stop sequence.
             import logging
