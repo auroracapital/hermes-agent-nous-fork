@@ -265,6 +265,14 @@ class SQLiteSessionMaintenance(SessionPortability):
             return len(session_ids)
         with translated():
             holder = self._store.holder()
+            # Probe guarded sweeps before the write transaction. With a WAL reader
+            # the empty case keeps selection off the writer. For any match, _do
+            # rechecks membership and guards in the transaction. New matches can
+            # wait for the next sweep, but expired tombstones still need reclaiming.
+            if exclude_active_write_guards and holder._read_one(
+                    f"SELECT 1 FROM sessions s WHERE {where} LIMIT 1", where_params) is None:
+                holder._execute_write(prune_retired_tombstones)
+                return PruneResult(count=0, deleted_ids=())
             count = holder._execute_write(_do)
         return PruneResult(count=count, deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
 

@@ -187,6 +187,8 @@ def retire_prunable(conn, session_ids, *, media_root):
     first unfenced id, so an aged-out marker would send the next turn back to the swept generation.
     A Bot Chat's mailbox receipts also outlive the horizon. A caller-named API id is not derived:
     its marker ages out, so the caller can use that id again, as for any other swept session."""
+    if not session_ids:
+        return []
     swept, (conversations, derived) = set(session_ids), _local_conversations(conn)
 
     def removable(sid):
