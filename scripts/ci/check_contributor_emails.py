@@ -14,6 +14,7 @@ Exit codes: 0 = every email mapped (or no new commits), 1 = at least one unmappe
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -55,13 +56,29 @@ def _git(*args: str) -> subprocess.CompletedProcess[str]:
                           check=False)
 
 
+def _attribution_base() -> str:
+    """Ref whose merge base bounds the commits this run is responsible for.
+
+    A pull request is responsible for the commits it adds on top of its base branch.
+    Comparing against origin/main instead charges a PR that targets another branch
+    with every commit that branch carries and main does not. Falls back to
+    origin/main when there is no PR base or the base branch was not fetched.
+    """
+    base = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if base and base != "main":
+        ref = f"origin/{base}"
+        if _git("rev-parse", "--verify", "--quiet", ref + "^{commit}").returncode == 0:
+            return ref
+    return "origin/main"
+
+
 def new_author_emails() -> list[str] | int:
-    """Sorted unique author emails (``sort -u``) since the merge base with origin/main.
+    """Sorted unique author emails (``sort -u``) since the merge base with the pull request base branch, or origin/main.
 
     Returns git's exit code instead when there is no merge base: the step's ``bash -e`` stopped
     there, before any review status.
     """
-    merge_base = _git("merge-base", "origin/main", "HEAD")
+    merge_base = _git("merge-base", _attribution_base(), "HEAD")
     if merge_base.returncode:
         return merge_base.returncode
     log = _git("log", f"{merge_base.stdout.strip()}..HEAD", "--format=%ae", "--no-merges").stdout
